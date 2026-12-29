@@ -35,22 +35,13 @@ Tune the CONFIG block below to match your game's key bindings and your
 own comfortable steering range.
 """
 
+import argparse
 import math
 import os
 import time
 import urllib.request
 
 import cv2
-import mediapipe as mp
-from pynput.keyboard import Controller, Key
-
-# MediaPipe's modern "Tasks" API (the old mp.solutions.hands API has been
-# removed from current mediapipe releases).
-BaseOptions = mp.tasks.BaseOptions
-HandLandmarker = mp.tasks.vision.HandLandmarker
-HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
-VisionRunningMode = mp.tasks.vision.RunningMode
-
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/1/hand_landmarker.task"
@@ -146,7 +137,7 @@ CONFIG = {
 }
 
 KEY_SCHEMES = {
-    "arrows": {"left": Key.left, "right": Key.right, "gas": Key.up, "brake": Key.down},
+    "arrows": {"left": "left", "right": "right", "gas": "up", "brake": "down"},
     "wasd": {"left": "a", "right": "d", "gas": "w", "brake": "s"},
 }
 
@@ -154,24 +145,25 @@ KEY_SCHEMES = {
 # Key manager - press/release safely, never double-press, always cleans up
 # ---------------------------------------------------------------------------
 class KeyManager:
-    def __init__(self, controller: Controller):
+    def __init__(self, controller=None):
         self.controller = controller
         self.held = set()
 
     def hold(self, key):
         if key not in self.held:
-            self.controller.press(key)
+            if self.controller is not None:
+                self.controller.press(key)
             self.held.add(key)
 
     def release(self, key):
         if key in self.held:
-            self.controller.release(key)
+            if self.controller is not None:
+                self.controller.release(key)
             self.held.discard(key)
 
     def release_all(self):
         for key in list(self.held):
-            self.controller.release(key)
-        self.held.clear()
+            self.release(key)
 
 
 # ---------------------------------------------------------------------------
@@ -226,13 +218,18 @@ def pinch_ratio(landmarks, frame_w, frame_h):
 class HandSteeringApp:
     def __init__(self, config):
         self.cfg = config
+        self.preview = self.cfg.get("preview", False)
         scheme = KEY_SCHEMES[self.cfg["key_scheme"]]
+        self.keys = KeyManager()
+        if not self.preview:
+            from pynput.keyboard import Controller, Key
+            if self.cfg["key_scheme"] == "arrows":
+                scheme = {action: getattr(Key, name) for action, name in scheme.items()}
+            self.keys = KeyManager(Controller())
         self.key_left = scheme["left"]
         self.key_right = scheme["right"]
         self.key_gas = scheme["gas"]
         self.key_brake = scheme["brake"]
-
-        self.keys = KeyManager(Controller())
 
         self.model_path = ensure_model_downloaded()
         self.det_conf = self.cfg["min_detection_confidence"]
@@ -258,6 +255,11 @@ class HandSteeringApp:
         """(Re)create the HandLandmarker with the current confidence
         settings. Called at startup and whenever the live '[' / ']'
         hotkeys change the confidence thresholds."""
+        import mediapipe as mp
+        BaseOptions = mp.tasks.BaseOptions
+        HandLandmarker = mp.tasks.vision.HandLandmarker
+        HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
+        VisionRunningMode = mp.tasks.vision.RunningMode
         if self.landmarker is not None:
             self.landmarker.close()
         options = HandLandmarkerOptions(
@@ -357,7 +359,7 @@ class HandSteeringApp:
         cv2.line(frame, (0, panel_h), (w, panel_h), (0, 200, 255), 1)
 
         status_color = (100, 220, 100) if not self.paused else (60, 60, 230)
-        header = f"{'PAUSED' if self.paused else 'LIVE'}"
+        header = "PAUSED" if self.paused else ("PREVIEW" if self.preview else "LIVE")
         cv2.putText(frame, header, (16, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                     status_color, 2, cv2.LINE_AA)
 
@@ -427,18 +429,14 @@ class HandSteeringApp:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cfg["frame_width"])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cfg["frame_height"])
 
-        if not cap.isOpened():
-            raise RuntimeError(
-                "Could not open webcam at index "
-                f"{self.cfg['camera_index']}. Check camera permissions / index."
-            )
-
         try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Cannot open camera {self.cfg['camera_index']}. Check --camera and permissions.")
             while True:
                 ok, frame = cap.read()
-                if not ok:
-                    print("Warning: failed to read frame from camera.")
-                    continue
+                if not ok or frame is None:
+                    raise RuntimeError("Camera stream stopped. Controls released. Reconnect and restart.")
+                import mediapipe as mp
 
                 if self.cfg["mirror_display"]:
                     frame = cv2.flip(frame, 1)
@@ -501,7 +499,8 @@ class HandSteeringApp:
                 else:
                     # Can't see both hands: don't steer, but keep smoother
                     # primed at 0 so we don't jerk on reacquisition.
-                    angle_deg = self.angle_smoother.value or 0.0
+                    self.angle_smoother.value = 0.0
+                    angle_deg = 0.0
                     if not self.paused:
                         self.steering_state = "CENTER"
                         self.keys.release(self.key_left)
@@ -520,8 +519,11 @@ class HandSteeringApp:
                 elif key == ord("c"):
                     # Calibrate: whatever angle you're holding right now
                     # becomes the new "center".
-                    current = self.angle_smoother.value or 0.0
-                    self.calibration_offset += current
+                    if hands_seen == 2:
+                        self.calibration_offset += self.angle_smoother.value or 0.0
+                        self.angle_smoother.value = 0.0
+                        self.steering_state = "CENTER"
+                        self.keys.release_all()
                 elif key == ord(" "):
                     self.paused = not self.paused
                     if self.paused:
@@ -543,9 +545,22 @@ class HandSteeringApp:
             self.landmarker.close()
 
 
+def parse_settings(argv=None):
+    parser = argparse.ArgumentParser(description="Configure camera and keyboard output")
+    parser.add_argument("--preview", action="store_true", help="Display gestures without sending keys")
+    parser.add_argument("--camera", type=int, default=CONFIG["camera_index"], help="Camera index")
+    parser.add_argument("--keys", choices=KEY_SCHEMES, default=CONFIG["key_scheme"])
+    args = parser.parse_args(argv)
+    if args.camera < 0:
+        parser.error("Camera index must be nonnegative")
+    return {**CONFIG, "preview": args.preview, "camera_index": args.camera, "key_scheme": args.keys}
+
+
 def main():
-    app = HandSteeringApp(CONFIG)
-    app.run()
+    try:
+        HandSteeringApp(parse_settings()).run()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":

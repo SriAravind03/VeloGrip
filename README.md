@@ -2,6 +2,12 @@
 
 **Turn your webcam and two hands into a virtual steering wheel.** VeloGrip lets you control compatible PC racing games using hand tracking—no physical steering wheel required.
 
+## Preview and calibration
+
+Run `python hand_steering.py --preview` first. The HUD shows the controls without initializing a keyboard controller. Use `--camera 1` for a second webcam and `--keys wasd` for alternate bindings. Press C with both hands visible to center the wheel. Quit preview and restart without `--preview` to enable game input. If the camera stream stops, the app releases held controls and exits.
+
+Run `python -m unittest -v` for tests with simulated inputs and camera failures. These checks require OpenCV and never open a real camera.
+
 ## Features
 
 - **Gesture steering:** Tilt both hands as if holding a steering wheel. The angle between your hands controls left and right steering.
